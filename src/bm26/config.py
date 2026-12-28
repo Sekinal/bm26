@@ -136,6 +136,20 @@ MICROCROSS_V3_FEATURES: tuple[str, ...] = (
     "static_res_mean",
 )
 
+# BM26-GraphAttn: the frozen NanoHybrid v3 score, and how its evidence is related within one
+# passage. All inputs are nonnegative.
+GRAPHATTN_FEATURES: tuple[str, ...] = (
+    "nano_v3",
+    "joint_coverage",
+    "bridge_1",
+    "bridge_1_raw",
+    "bridge_1_pos",
+    "bridge_2",
+    "semantic_order",
+    "attention_concentration",
+    "distilled_residual",
+)
+
 ExperimentMode = Literal[
     "bm26_term",
     "bm26_core",
@@ -149,6 +163,7 @@ ExperimentMode = Literal[
     "bm26_nanohybrid_v3",
     "bm26_microcross_v3_17m",
     "bm26_microcross_v3_32m",
+    "bm26_graphattn",
 ]
 
 _MODE_FEATURES: dict[ExperimentMode, tuple[str, ...]] = {
@@ -164,6 +179,7 @@ _MODE_FEATURES: dict[ExperimentMode, tuple[str, ...]] = {
     "bm26_nanohybrid_v3": NANOHYBRID_V3_FEATURES,
     "bm26_microcross_v3_17m": MICROCROSS_V3_FEATURES,
     "bm26_microcross_v3_32m": MICROCROSS_V3_FEATURES,
+    "bm26_graphattn": GRAPHATTN_FEATURES,
 }
 
 

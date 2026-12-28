@@ -149,6 +149,15 @@ NONNEGATIVE_V3 = NONNEGATIVE_V2 | {
     "static_agree",
     "static_res_mean",
     "nano_v3",
+    # GraphAttn
+    "joint_coverage",
+    "bridge_1",
+    "bridge_1_raw",
+    "bridge_1_pos",
+    "bridge_2",
+    "semantic_order",
+    "attention_concentration",
+    "distilled_residual",
 }
 
 # Plain mathematical functions, accepted so that simplified equations parse again.

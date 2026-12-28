@@ -16,6 +16,7 @@ from bm26.certificate import certify_term_equation
 from bm26.config import CORE_FEATURES, ExperimentMode, PipelineConfig, TeacherBackendChoice
 from bm26.evaluate import EvaluationReport
 from bm26.export import LANGUAGES, export_kernel
+from bm26.graphattn import GraphAttnReport, graphattn_root, run_graphattn_ablation
 from bm26.micro_v3 import MicroSize
 from bm26.pipeline import ALL_MODES, Pipeline
 from bm26.static_v3 import POOLS
@@ -731,3 +732,59 @@ def v3_eval(
     report = pipeline.evaluate(targets, sizes=sizes, cascade_k=cascade_k, n_resamples=resamples)
     _print_v3_report(report)
     console.print(f"Wrote {pipeline.root / f'report_v3_{targets}.md'}")
+
+
+def _print_graphattn(report: GraphAttnReport) -> None:
+    table = Table(
+        "ID",
+        "Macro NDCG@10",
+        "Delta [95% CI]",
+        "ms/query",
+        "Equation",
+        title=f"GraphAttn on source dev, top {report.top_k}",
+    )
+    for s in report.systems:
+        c = s.comparison
+        table.add_row(
+            s.id,
+            f"{s.record.macro_ndcg:.4f}",
+            f"{c.delta:+.4f} ({c.ci_low:+.4f}, {c.ci_high:+.4f})",
+            f"{s.feature_ms:.2f}",
+            s.record.expression,
+            style="bold" if s.id == report.gate.challenger_id else None,
+        )
+    console.print(table)
+    gate = Table("Criterion", "Required", "Observed", "Passed", title="Promotion gate")
+    for criterion in report.gate.criteria:
+        gate.add_row(
+            criterion.name,
+            criterion.required,
+            "n/a" if criterion.observed is None else f"{criterion.observed:+.4f}",
+            "yes" if criterion.passed else "no",
+        )
+    console.print(gate)
+    verdict = "promoted" if report.promoted else "not promoted"
+    console.print(f"{report.gate.challenger_id}: {verdict}")
+
+
+@app.command("v3-graphattn")
+@v3_app.command("graphattn")
+def v3_graphattn(
+    ctx: typer.Context,
+    top_k: Annotated[
+        int, typer.Option(min=10, help="Rerank this many candidates of NanoHybrid v3.")
+    ] = 32,
+    run_pysr: RunPySROption = False,
+    distill: Annotated[
+        bool,
+        typer.Option("--distill/--no-distill", help="Also fit the low-rank kernel of A6."),
+    ] = True,
+    resamples: Annotated[int, typer.Option(min=1, help="Paired bootstrap draws.")] = 20_000,
+) -> None:
+    """Run the GraphAttn ablation and promotion gate on the cached source pools."""
+    pipeline = _v3_pipeline(ctx)
+    report = run_graphattn_ablation(
+        pipeline, top_k=top_k, run_pysr=run_pysr, distill=distill, n_resamples=resamples
+    )
+    _print_graphattn(report)
+    console.print(f"Wrote {graphattn_root(pipeline) / 'report_graphattn.md'}")
