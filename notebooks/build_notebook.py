@@ -64,9 +64,18 @@ print("Artifacts:", ARTIFACTS)""",
         """#@title Install uv and BM26
 def run(*command, cwd=None):
     \"\"\"Run a command, streaming its output, and stop the notebook if it fails.\"\"\"
+    import os
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("UV_SYSTEM_PYTHON", "UV_PIP_SYSTEM_PYTHON")
+    }
+    env["MPLBACKEND"] = "Agg"
     process = subprocess.Popen(
         [str(part) for part in command],
         cwd=cwd,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,

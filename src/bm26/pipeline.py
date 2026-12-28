@@ -8,6 +8,7 @@ less source data than BM26. Target datasets are only used by `evaluate`.
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 from collections.abc import Callable, Iterator, Sequence
@@ -347,6 +348,11 @@ class Pipeline:
                 logger.info("%s/%s: %s", spec.name, spec.split, stats)
                 metadata = self._metadata(spec, teacher.backend)
                 save_scored_pool(self.pool_path(spec), frame, metadata)
+                # Free corpus & positional index between splits so low-RAM GPU VMs never OOM.
+                self._datasets.pop(spec, None)
+                self._indexes.pop(spec.name, None)
+                del dataset, index
+                gc.collect()
             label = f"{spec.name}/{spec.split}"
             audits[label] = audit_saturation(frame["teacher_logit"].to_numpy())
         return audits
