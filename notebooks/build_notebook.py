@@ -15,8 +15,9 @@ CELLS: list[tuple[str, str]] = [
         """# BM26: distill a neural reranker into a one-line ranking law
 
 This notebook runs the complete experiment. It distills **Qwen3-Reranker-4B** into symbolic
-equations with **PySR**, locks them on source data (NFCorpus, FiQA), and evaluates them
-zero-shot on unseen BEIR collections (SciFact, TREC-COVID, ArguAna).
+equations with **PySR**, locks them on 3 diverse source domains (NFCorpus medical, FiQA finance,
+CQADupStack Android/Unix tech forums), and evaluates them zero-shot on 5 unseen BEIR collections
+(SciFact, TREC-COVID, ArguAna, SCIDOCS, CQADupStack Programmers).
 
 Choose **Runtime > Change runtime type > GPU** first. Every phase stores its results in the
 artifacts directory and reuses them, so you can rerun the notebook after a disconnect.""",
@@ -79,14 +80,24 @@ def run(*command, cwd=None):
 run("pip", "install", "-q", "uv")
 WORKDIR = Path("/content/bm26")
 if not WORKDIR.exists():
+    zip_bundle = Path(PROJECT_DIR, "bm26_src.zip")
     if REPO_URL:
         run("git", "clone", "--depth", "1", REPO_URL, WORKDIR)
+    elif zip_bundle.exists():
+        import zipfile
+
+        WORKDIR.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(zip_bundle) as zf:
+            zf.extractall(WORKDIR)
+        print(f"Extracted {zip_bundle} -> {WORKDIR}")
     elif Path(PROJECT_DIR, "pyproject.toml").exists():
         # A local copy is much faster than running from Drive.
         ignored = shutil.ignore_patterns(".venv", ".git", "artifacts", "__pycache__", ".*_cache")
         shutil.copytree(PROJECT_DIR, WORKDIR, ignore=ignored)
     else:
-        raise FileNotFoundError("Set REPO_URL, or upload the project to PROJECT_DIR.")
+        raise FileNotFoundError(
+            "Set REPO_URL, or upload bm26_src.zip / project files to PROJECT_DIR."
+        )
 run("uv", "sync", "--frozen", cwd=WORKDIR)""",
     ),
     (

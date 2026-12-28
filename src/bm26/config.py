@@ -15,6 +15,11 @@ DatasetName = Literal[
     "arguana",
     "trec-covid",
     "scidocs",
+    "cqadupstack-android",
+    "cqadupstack-physics",
+    "cqadupstack-programmers",
+    "cqadupstack-stats",
+    "cqadupstack-unix",
 ]
 
 # How repeated query terms are weighted: 1, 1 + ln(qtf), or qtf.
@@ -252,9 +257,24 @@ class PipelineConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    train_datasets: tuple[DatasetSplitSpec, ...] = _specs("train", "nfcorpus", "fiqa")
-    dev_datasets: tuple[DatasetSplitSpec, ...] = _specs("dev", "nfcorpus", "fiqa")
-    eval_datasets: tuple[DatasetSplitSpec, ...] = _specs("test", "scifact", "trec-covid", "arguana")
+    train_datasets: tuple[DatasetSplitSpec, ...] = (
+        DatasetSplitSpec(name="nfcorpus", split="train"),
+        DatasetSplitSpec(name="fiqa", split="train"),
+        DatasetSplitSpec(name="cqadupstack-android", split="test"),
+    )
+    dev_datasets: tuple[DatasetSplitSpec, ...] = (
+        DatasetSplitSpec(name="nfcorpus", split="dev"),
+        DatasetSplitSpec(name="fiqa", split="dev"),
+        DatasetSplitSpec(name="cqadupstack-unix", split="test"),
+    )
+    eval_datasets: tuple[DatasetSplitSpec, ...] = _specs(
+        "test",
+        "scifact",
+        "trec-covid",
+        "arguana",
+        "scidocs",
+        "cqadupstack-programmers",
+    )
     top_k_candidates: int = Field(default=100, ge=10, le=1000)
     query_weighting: QueryWeighting = "binary"
     teacher: TeacherConfig = Field(default_factory=TeacherConfig)

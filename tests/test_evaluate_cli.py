@@ -153,8 +153,12 @@ def test_targets_are_never_loaded_before_evaluation(
     Pipeline(pipeline_config, **pipeline_options).prepare()
     load = pipeline_options["load_dataset"]
 
+    source_names = {
+        s.name for s in (*pipeline_config.train_datasets, *pipeline_config.dev_datasets)
+    }
+
     def guarded(spec: Any, **kwargs: Any) -> Any:
-        assert spec.name in {"nfcorpus", "fiqa"}, "target data leaked into development"
+        assert spec.name in source_names, "target data leaked into development"
         return load(spec, **kwargs)
 
     source_only = Pipeline(pipeline_config, **{**pipeline_options, "load_dataset": guarded})
