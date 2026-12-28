@@ -38,6 +38,7 @@ TeacherBackendChoice = Literal["auto", "vllm", "transformers", "cross_encoder"]
 TargetNormalization = Literal["zscore", "mad"]
 PairwiseLoss = Literal["margin_mse", "logistic"]
 TermFamily = Literal["structured", "unrestricted"]
+SearchGrammar = Literal["legacy", "monotone"]
 
 # BM26-T: inputs of a per-term contribution f(tf, idf, dl_ratio), summed over matched terms.
 TERM_FEATURES: tuple[str, ...] = ("tf", "idf", "dl_ratio")
@@ -274,6 +275,9 @@ class PySRConfig(BaseModel):
     """Hyperparameters controlling PySR symbolic regression evolution."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # "monotone" offers only +, *, and nondecreasing functions, for document-level modes.
+    grammar: SearchGrammar = "legacy"
 
     niterations: int = Field(default=80, ge=1)
     populations: int = Field(default=24, ge=2)

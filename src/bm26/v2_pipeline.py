@@ -88,6 +88,9 @@ FloatArray = NDArray[np.float64]
 Rankings = dict[str, list[str]]
 Stage = Literal["retrieval", "rerank"]
 Group = Literal["legacy", "fresh", "combined"]
+PoolDirectory = Literal["dev", "eval"]
+# NDCG@10 by system and query on one target.
+QueryScores = dict[str, dict[str, float]]
 
 V2_MODES: tuple[ExperimentMode, ...] = (
     "bm26_lexical_v2",
@@ -377,7 +380,7 @@ class V2Pipeline:
         if leaked or repeated:
             msg = f"Fresh datasets overlap source {leaked} or legacy {sorted(map(str, repeated))}."
             raise ValueError(msg)
-        self._load_dataset = load_dataset
+        self.load_dataset = load_dataset
         self._static_factory = static_factory
         self._micro_factory = micro_factory
         self._search = search
@@ -407,11 +410,13 @@ class V2Pipeline:
         """Result of evolving one mode."""
         return self.root / "equations" / f"{mode}.json"
 
-    def _write(self, path: Path, text: str) -> None:
+    def write(self, path: Path, text: str) -> None:
+        """Write an artifact, creating its directory."""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text)
 
-    def _read(self, path: Path, command: str) -> str:
+    def read(self, path: Path, command: str) -> str:
+        """Read an artifact, or name the command that creates it."""
         if not path.exists():
             msg = f"{path} does not exist; run `bm26 {command}` first."
             raise FileNotFoundError(msg)
@@ -507,7 +512,7 @@ class V2Pipeline:
         if cached is not None:
             return cached[0]
 
-        dataset = self._load_dataset(spec, max_queries=found.max_queries, seed=found.seed)
+        dataset = self.load_dataset(spec, max_queries=found.max_queries, seed=found.seed)
         collection = self._collect(dataset, found.bm25, found.query_weighting)
         candidates = {
             str(q): [str(d) for d in docs]
@@ -532,15 +537,14 @@ class V2Pipeline:
         specs = (*self.config.train_datasets, *self.config.dev_datasets)
         return {spec: self.enrich_source(spec) for spec in sorted(specs, key=lambda s: s.name)}
 
-    def _union_pool(
+    def _union_location(
         self,
         spec: DatasetSplitSpec,
-        dataset: RetrievalDataset,
         core: CoreV2Tuning,
-        directory: str,
+        directory: PoolDirectory,
         max_queries: int | None,
-    ) -> tuple[pd.DataFrame, PoolTiming]:
-        """Build or load first-stage candidates united with static neighbors."""
+    ) -> tuple[Path, PoolSettings]:
+        """Return where a union pool is cached, and the settings it must have."""
         cfg, v2 = self.config, self.v2
         first_stage = "bm25" if v2.first_stage == "bm25" else core.core_b.params.model_dump_json()
         settings = PoolSettings(
@@ -552,7 +556,35 @@ class V2Pipeline:
             query_weighting=cfg.query_weighting,
             features=v2.features,
         )
-        path = self.root / "pools" / directory / f"{spec.name}-{spec.split}.parquet"
+        return self.root / "pools" / directory / f"{spec.name}-{spec.split}.parquet", settings
+
+    def cached_union_pool(
+        self,
+        spec: DatasetSplitSpec,
+        core: CoreV2Tuning,
+        directory: PoolDirectory,
+        max_queries: int | None = None,
+    ) -> pd.DataFrame:
+        """Load a union pool that an earlier phase built; never compute a feature."""
+        path, settings = self._union_location(spec, core, directory, max_queries)
+        cached = _load_pool(path, settings)
+        if cached is None:
+            command = "v2-eval" if directory == "eval" else "v2-evolve --dev-pools union"
+            msg = f"{path} is missing or has other settings; run `bm26 {command}` first."
+            raise FileNotFoundError(msg)
+        return cached[0]
+
+    def _union_pool(
+        self,
+        spec: DatasetSplitSpec,
+        dataset: RetrievalDataset,
+        core: CoreV2Tuning,
+        directory: PoolDirectory,
+        max_queries: int | None,
+    ) -> tuple[pd.DataFrame, PoolTiming]:
+        """Build or load first-stage candidates united with static neighbors."""
+        cfg, v2 = self.config, self.v2
+        path, settings = self._union_location(spec, core, directory, max_queries)
         cached = _load_pool(path, settings)
         if cached is not None:
             return cached
@@ -598,7 +630,7 @@ class V2Pipeline:
         weighting = self.config.query_weighting
         splits = []
         for spec in self.config.dev_datasets:
-            dataset = self._load_dataset(spec, max_queries=None, seed=self.config.seed)
+            dataset = self.load_dataset(spec, max_queries=None, seed=self.config.seed)
             splits.append(
                 RetrievalSplit(
                     name=spec.name,
@@ -627,28 +659,28 @@ class V2Pipeline:
             msg = f"Core-B upper bounds are violated on {failed}."
             raise RuntimeError(msg)
         report = CoreReport(tuning=tuning, bounds=bounds)
-        self._write(self.core_path, report.model_dump_json(indent=2))
+        self.write(self.core_path, report.model_dump_json(indent=2))
         return report
 
     def load_core(self) -> CoreReport:
         """Read the tuned first-stage scorers."""
-        return CoreReport.model_validate_json(self._read(self.core_path, "v2-core"))
+        return CoreReport.model_validate_json(self.read(self.core_path, "v2-core"))
 
     # ---------------------------------------------------------------------- phase: evolve
 
-    def _objectives(
+    def objectives(
         self, pools: Mapping[DatasetSplitSpec, pd.DataFrame], core: CoreV2Tuning
     ) -> tuple[RerankObjective, RerankObjective]:
         """Return (polishing, selection) objectives over disjoint halves of dev."""
         halves: tuple[list[PoolSplit], list[PoolSplit]] = [], []
         for spec in self.config.dev_datasets:
             if self.v2.dev_pools == "union":
-                dataset = self._load_dataset(spec, max_queries=None, seed=self.config.seed)
+                dataset = self.load_dataset(spec, max_queries=None, seed=self.config.seed)
                 frame, _ = self._union_pool(spec, dataset, core, "dev", None)
             else:
                 source = self.config.artifacts_dir / "pools" / f"{spec.name}-{spec.split}.parquet"
                 _, found = load_scored_pool(source)
-                dataset = self._load_dataset(spec, max_queries=found.max_queries, seed=found.seed)
+                dataset = self.load_dataset(spec, max_queries=found.max_queries, seed=found.seed)
                 frame = pools[spec]
             qrels = dataset.positive_qrels()
             split = split_dev_queries(list(qrels), self.config.seed)
@@ -656,6 +688,40 @@ class V2Pipeline:
                 kept = frame[frame["query_id"].isin(query_ids)].reset_index(drop=True)
                 part.append(PoolSplit(spec.name, kept, {qid: qrels[qid] for qid in query_ids}))
         return RerankObjective(halves[0]), RerankObjective(halves[1])
+
+    def training_pools(self, pools: Mapping[DatasetSplitSpec, pd.DataFrame]) -> list[TrainingPool]:
+        """Wrap the enriched training pools as input of the symbolic search."""
+        # Document-level modes never read the index of a pool, so an empty one stands in for
+        # three full corpora.
+        unused = InvertedIndex({"-": Document(doc_id="-")})
+        return [TrainingPool(s.name, pools[s], unused, {}) for s in self.config.train_datasets]
+
+    def evolve_mode(
+        self,
+        mode: ExperimentMode,
+        training: Sequence[TrainingPool],
+        polishing: RerankObjective,
+        selection: RerankObjective,
+        *,
+        pysr: PySRConfig | None = None,
+        require_monotone: bool = False,
+    ) -> EvolutionResult:
+        """Evolve one mode with the configured budgets; nothing is written."""
+        cfg = self.config
+        return evolve_equations(
+            mode,
+            training,
+            polishing,
+            selection,
+            pysr=pysr or self.v2.pysr,
+            sampler=cfg.pairs,
+            polish=cfg.polish,
+            weighting=cfg.query_weighting,
+            max_finalists=cfg.max_finalists,
+            tolerance=cfg.selection_tolerance,
+            search=self._search,
+            require_monotone=require_monotone,
+        )
 
     def evolve(self, modes: Sequence[ExperimentMode] | None = None) -> list[EvolutionResult]:
         """Evolve, polish, and select one equation per mode, then lock all v2 systems."""
@@ -665,32 +731,16 @@ class V2Pipeline:
             msg = f"Modes {unavailable} are unavailable; choose from {list(self.v2.modes)}."
             raise ValueError(msg)
         core = self.load_core()
-        cfg = self.config
         pools = self.enrich()
-        # Document-level modes never read the index of a pool, so an empty one stands in for
-        # three full corpora.
-        unused = InvertedIndex({"-": Document(doc_id="-")})
-        training = [TrainingPool(s.name, pools[s], unused, {}) for s in cfg.train_datasets]
-        polishing, selection = self._objectives(pools, core.tuning)
+        training = self.training_pools(pools)
+        polishing, selection = self.objectives(pools, core.tuning)
         results = []
         for mode in modes:
-            result = evolve_equations(
-                mode,
-                training,
-                polishing,
-                selection,
-                pysr=self.v2.pysr,
-                sampler=cfg.pairs,
-                polish=cfg.polish,
-                weighting=cfg.query_weighting,
-                max_finalists=cfg.max_finalists,
-                tolerance=cfg.selection_tolerance,
-                search=self._search,
-            )
+            result = self.evolve_mode(mode, training, polishing, selection)
             record = V2Evolution(
                 features=self.v2.features, dev_pools=self.v2.dev_pools, result=result
             )
-            self._write(self.evolution_path(mode), record.model_dump_json(indent=2))
+            self.write(self.evolution_path(mode), record.model_dump_json(indent=2))
             results.append(result)
         self._freeze(core.tuning)
         return results
@@ -709,11 +759,11 @@ class V2Pipeline:
             features=self.v2.features, core=core, equations=equations, dev_pools=dev_pools
         )
         lock = _LockFile(sha256=systems.digest, systems=systems)
-        self._write(self.frozen_path, lock.model_dump_json(indent=2))
+        self.write(self.frozen_path, lock.model_dump_json(indent=2))
 
     def load_systems(self) -> FrozenV2:
         """Read the locked systems, verifying their digest and feature models."""
-        lock = _LockFile.model_validate_json(self._read(self.frozen_path, "v2-evolve"))
+        lock = _LockFile.model_validate_json(self.read(self.frozen_path, "v2-evolve"))
         if lock.systems.digest != lock.sha256:
             msg = f"{self.frozen_path} was modified after it was locked."
             raise ValueError(msg)
@@ -727,7 +777,7 @@ class V2Pipeline:
 
     # -------------------------------------------------------------------- phase: evaluate
 
-    def _learned(self) -> dict[str, LearnedRanker]:
+    def learned_controls(self) -> dict[str, LearnedRanker]:
         """Fit the learned controls of every mode on the enriched training pools."""
         pools = self.enrich()
         frames = [pools[spec] for spec in self.config.train_datasets]
@@ -767,22 +817,24 @@ class V2Pipeline:
                     runs[name][qid] = [doc_id for doc_id, _ in hits]
         return runs, watch.per_query_ms(len(dataset.queries))
 
-    def evaluate(self, n_resamples: int = 10_000) -> V2Report:
-        """Evaluate all locked and learned systems on every query of every target."""
-        systems = self.load_systems()
-        learned = self._learned()
-        seed = self.config.seed
-        stages: dict[str, Stage] = {}
-        results: list[V2DatasetResult] = []
-        differences: dict[str, dict[str, FloatArray]] = {}
-        latencies: list[dict[str, float]] = []
-        targets: list[tuple[Literal["legacy", "fresh"], DatasetSplitSpec]] = [
+    def targets(self) -> list[tuple[Literal["legacy", "fresh"], DatasetSplitSpec]]:
+        """Return the target splits with their groups."""
+        return [
             *(("legacy", spec) for spec in self.config.eval_datasets),
             *(("fresh", spec) for spec in self.v2.fresh_datasets),
         ]
-        for group, spec in targets:
-            dataset = self._load_dataset(spec, max_queries=self.v2.max_eval_queries, seed=seed)
-            qrels, queries = dataset.qrels, dataset.queries
+
+    def evaluate(self, n_resamples: int = 10_000) -> V2Report:
+        """Evaluate all locked and learned systems on every query of every target."""
+        systems = self.load_systems()
+        learned = self.learned_controls()
+        seed = self.config.seed
+        stages: dict[str, Stage] = {}
+        results: list[V2DatasetResult] = []
+        ndcg: dict[str, QueryScores] = {}
+        latencies: list[dict[str, float]] = []
+        for group, spec in self.targets():
+            dataset = self.load_dataset(spec, max_queries=self.v2.max_eval_queries, seed=seed)
             frame, timing = self._union_pool(
                 spec, dataset, systems.core, "eval", self.v2.max_eval_queries
             )
@@ -798,72 +850,25 @@ class V2Pipeline:
                 reranked[mode] = np.broadcast_to(record.compiled()(*columns), (len(frame),))
             reranked.update({name: model.score(frame) for name, model in learned.items()})
             for name, scores in reranked.items():
-                runs[name] = complete_rankings(queries, rank_frame(frame, scores))
+                runs[name] = complete_rankings(dataset.queries, rank_frame(frame, scores))
                 stages[name] = "rerank"
 
-            union = complete_rankings(
-                queries,
-                {str(q): [str(d) for d in docs] for q, docs in frame.groupby("query_id")["doc_id"]},
+            result, ndcg[spec.name] = evaluate_target(
+                dataset, group, frame, runs, n_resamples=n_resamples, seed=seed
             )
-            bm25 = runs[REFERENCE]
-            ndcg = {name: per_query_ndcg(qrels, run) for name, run in runs.items()}
-            reference = ndcg[REFERENCE]
-            differences[spec.name] = {
-                name: np.array([by_query[q] - reference[q] for q in reference])
-                for name, by_query in ndcg.items()
-                if name != REFERENCE
-            }
-            results.append(
-                V2DatasetResult(
-                    dataset=spec.name,
-                    group=group,
-                    num_queries=len(reference),
-                    oracle_bm25_50=compute_candidate_oracle_ndcg(
-                        qrels, {q: docs[:50] for q, docs in bm25.items()}
-                    ),
-                    oracle_bm25_100=compute_candidate_oracle_ndcg(qrels, bm25),
-                    oracle_union=compute_candidate_oracle_ndcg(qrels, union),
-                    mean_union_size=len(frame) / len(queries),
-                    systems={name: evaluate_rankings(qrels, run) for name, run in runs.items()},
-                    comparisons={
-                        name: paired_significance_test(
-                            reference, by_query, n_resamples=n_resamples, seed=seed
-                        )
-                        for name, by_query in ndcg.items()
-                        if name != REFERENCE
-                    },
-                    p_holm={},
-                )
-            )
+            results.append(result)
             latencies.append({**retrieval_ms, **timing.model_dump()})
-            logger.info("Evaluated %s: %d queries", spec.name, len(reference))
+            logger.info("Evaluated %s: %d queries", spec.name, result.num_queries)
 
-        adjusted = holm_bonferroni(
-            {f"{r.dataset}/{s}": c.p_value for r in results for s, c in r.comparisons.items()}
-        )
-        results = [
-            r.model_copy(
-                update={"p_holm": {s: adjusted[f"{r.dataset}/{s}"] for s in r.comparisons}}
-            )
-            for r in results
-        ]
-        members: dict[Group, list[V2DatasetResult]] = {
-            "legacy": [r for r in results if r.group == "legacy"],
-            "fresh": [r for r in results if r.group == "fresh"],
-            "combined": results,
-        }
+        datasets, groups = summarize_targets(results, ndcg, stages, n_resamples, seed)
         report = V2Report(
             systems_sha256=systems.digest,
             config=self.v2,
             core={name: t.params.model_dump_json() for name, t in systems.core.systems.items()},
             equations={mode: record.expression for mode, record in systems.equations.items()},
             equation_dev_pools=systems.dev_pools,
-            datasets=tuple(results),
-            groups=tuple(
-                _aggregate(group, part, differences, stages, n_resamples, seed)
-                for group, part in members.items()
-                if part
-            ),
+            datasets=datasets,
+            groups=groups,
             latency_ms={
                 name: float(np.mean([latency[name] for latency in latencies]))
                 for name in latencies[0]
@@ -873,8 +878,8 @@ class V2Pipeline:
                 for mode, record in systems.equations.items()
             },
         )
-        self._write(self.root / "results_v2.json", report.model_dump_json(indent=2))
-        self._write(self.root / "report_v2.md", v2_report_markdown(report))
+        self.write(self.root / "results_v2.json", report.model_dump_json(indent=2))
+        self.write(self.root / "report_v2.md", v2_report_markdown(report))
         return report
 
     def run(
@@ -884,6 +889,96 @@ class V2Pipeline:
         self.core()
         self.evolve(modes)
         return self.evaluate(n_resamples)
+
+
+# -------------------------------------------------------------------------- statistics
+
+
+def evaluate_target(
+    dataset: RetrievalDataset,
+    group: Literal["legacy", "fresh"],
+    frame: pd.DataFrame,
+    runs: Mapping[str, Rankings],
+    *,
+    n_resamples: int,
+    seed: int,
+) -> tuple[V2DatasetResult, QueryScores]:
+    """Score all runs on one target; return also each system's NDCG@10 by query.
+
+    Holm-adjusted p-values stay empty until `summarize_targets` has seen every target.
+    """
+    qrels, queries = dataset.qrels, dataset.queries
+    union = complete_rankings(
+        queries,
+        {str(q): [str(d) for d in docs] for q, docs in frame.groupby("query_id")["doc_id"]},
+    )
+    bm25 = runs[REFERENCE]
+    ndcg = {name: per_query_ndcg(qrels, run) for name, run in runs.items()}
+    reference = ndcg[REFERENCE]
+    result = V2DatasetResult(
+        dataset=dataset.name,
+        group=group,
+        num_queries=len(reference),
+        oracle_bm25_50=compute_candidate_oracle_ndcg(
+            qrels, {q: docs[:50] for q, docs in bm25.items()}
+        ),
+        oracle_bm25_100=compute_candidate_oracle_ndcg(qrels, bm25),
+        oracle_union=compute_candidate_oracle_ndcg(qrels, union),
+        mean_union_size=len(frame) / len(queries),
+        systems={name: evaluate_rankings(qrels, run) for name, run in runs.items()},
+        comparisons={
+            name: paired_significance_test(reference, by_query, n_resamples=n_resamples, seed=seed)
+            for name, by_query in ndcg.items()
+            if name != REFERENCE
+        },
+        p_holm={},
+    )
+    return result, ndcg
+
+
+def query_differences(ndcg: QueryScores, system: str, baseline: str) -> FloatArray:
+    """Return the per-query NDCG@10 of a system minus that of a baseline."""
+    return np.array([ndcg[system][q] - value for q, value in ndcg[baseline].items()])
+
+
+def group_members(results: Sequence[V2DatasetResult]) -> dict[Group, list[V2DatasetResult]]:
+    """Return the nonempty groups of targets."""
+    members: dict[Group, list[V2DatasetResult]] = {
+        "legacy": [r for r in results if r.group == "legacy"],
+        "fresh": [r for r in results if r.group == "fresh"],
+        "combined": list(results),
+    }
+    return {group: part for group, part in members.items() if part}
+
+
+def summarize_targets(
+    results: Sequence[V2DatasetResult],
+    ndcg: Mapping[str, QueryScores],
+    stages: Mapping[str, Stage],
+    n_resamples: int,
+    seed: int,
+) -> tuple[tuple[V2DatasetResult, ...], tuple[V2GroupResult, ...]]:
+    """Adjust all per-dataset p-values, and compute the macro results of each group."""
+    adjusted = holm_bonferroni(
+        {f"{r.dataset}/{s}": c.p_value for r in results for s, c in r.comparisons.items()}
+    )
+    datasets = tuple(
+        r.model_copy(update={"p_holm": {s: adjusted[f"{r.dataset}/{s}"] for s in r.comparisons}})
+        for r in results
+    )
+    differences = {
+        dataset: {
+            system: query_differences(scores, system, REFERENCE)
+            for system in scores
+            if system != REFERENCE
+        }
+        for dataset, scores in ndcg.items()
+    }
+    groups = tuple(
+        _aggregate(group, part, differences, stages, n_resamples, seed)
+        for group, part in group_members(datasets).items()
+    )
+    return datasets, groups
 
 
 # --------------------------------------------------------------------------- reporting
@@ -931,6 +1026,59 @@ def _aggregate(
     )
 
 
+def group_tables(groups: Sequence[V2GroupResult]) -> list[str]:
+    """Render the macro results of each group as Markdown lines."""
+    lines: list[str] = []
+    for group in groups:
+        lines += [
+            f"## {group.group.capitalize()}-{len(group.datasets)} macro average",
+            "",
+            f"{', '.join(group.datasets)}. Candidate oracle NDCG@10: BM25@50 "
+            f"{group.oracle_bm25_50:.4f}, BM25@100 {group.oracle_bm25_100:.4f}, union "
+            f"{group.oracle_union:.4f}.",
+            "",
+            "| System | Stage | NDCG@10 | MRR@10 | Recall@100 | Delta [95% CI] | p (Holm) |",
+            "|---|---|---:|---:|---:|---|---:|",
+        ]
+        for s in sorted(group.systems, key=lambda s: (-s.ndcg_at_10, s.system)):
+            c = s.comparison
+            delta = "-" if c is None else f"{c.delta:+.4f} [{c.ci_low:+.4f}, {c.ci_high:+.4f}]"
+            p_value = "-" if s.p_holm is None else f"{s.p_holm:.4f}"
+            lines.append(
+                f"| {s.system} | {s.stage} | {s.ndcg_at_10:.4f} | {s.mrr_at_10:.4f} "
+                f"| {s.recall_at_100:.4f} | {delta} | {p_value} |"
+            )
+        lines.append("")
+    return lines
+
+
+def dataset_table(datasets: Sequence[V2DatasetResult]) -> list[str]:
+    """Render NDCG@10 of every system on every target as Markdown lines."""
+    lines = [
+        "## NDCG@10 by dataset",
+        "",
+        f"| System | {' | '.join(d.dataset for d in datasets)} |",
+        f"|---|{'---:|' * len(datasets)}",
+        f"| queries | {' | '.join(str(d.num_queries) for d in datasets)} |",
+        f"| oracle BM25@50 | {' | '.join(f'{d.oracle_bm25_50:.4f}' for d in datasets)} |",
+        f"| oracle union | {' | '.join(f'{d.oracle_union:.4f}' for d in datasets)} |",
+        f"| union size | {' | '.join(f'{d.mean_union_size:.1f}' for d in datasets)} |",
+    ]
+    for system in datasets[0].systems:
+        # An asterisk marks a Holm-adjusted p-value below 0.05.
+        cells = [
+            f"{d.systems[system].ndcg_at_10:.4f}{'*' if d.p_holm.get(system, 1.0) < 0.05 else ''}"
+            for d in datasets
+        ]
+        lines.append(f"| {system} | {' | '.join(cells)} |")
+    return [
+        *lines,
+        "",
+        "`*`: differs from BM25, Holm-adjusted p < 0.05 over all dataset-system pairs.",
+        "",
+    ]
+
+
 def v2_report_markdown(report: V2Report) -> str:
     """Render the v2 results as Markdown."""
     cfg = report.config
@@ -957,48 +1105,9 @@ def v2_report_markdown(report: V2Report) -> str:
         *(f"- `bm26_{name}_v2`: `{text}`" for name, text in report.core.items()),
         "",
     ]
-    for group in report.groups:
-        lines += [
-            f"## {group.group.capitalize()}-{len(group.datasets)} macro average",
-            "",
-            f"{', '.join(group.datasets)}. Candidate oracle NDCG@10: BM25@50 "
-            f"{group.oracle_bm25_50:.4f}, BM25@100 {group.oracle_bm25_100:.4f}, union "
-            f"{group.oracle_union:.4f}.",
-            "",
-            "| System | Stage | NDCG@10 | MRR@10 | Recall@100 | Delta [95% CI] | p (Holm) |",
-            "|---|---|---:|---:|---:|---|---:|",
-        ]
-        for s in sorted(group.systems, key=lambda s: (-s.ndcg_at_10, s.system)):
-            c = s.comparison
-            delta = "-" if c is None else f"{c.delta:+.4f} [{c.ci_low:+.4f}, {c.ci_high:+.4f}]"
-            p_value = "-" if s.p_holm is None else f"{s.p_holm:.4f}"
-            lines.append(
-                f"| {s.system} | {s.stage} | {s.ndcg_at_10:.4f} | {s.mrr_at_10:.4f} "
-                f"| {s.recall_at_100:.4f} | {delta} | {p_value} |"
-            )
-        lines.append("")
-    names = [d.dataset for d in report.datasets]
     lines += [
-        "## NDCG@10 by dataset",
-        "",
-        f"| System | {' | '.join(names)} |",
-        f"|---|{'---:|' * len(names)}",
-        f"| queries | {' | '.join(str(d.num_queries) for d in report.datasets)} |",
-        f"| oracle BM25@50 | {' | '.join(f'{d.oracle_bm25_50:.4f}' for d in report.datasets)} |",
-        f"| oracle union | {' | '.join(f'{d.oracle_union:.4f}' for d in report.datasets)} |",
-        f"| union size | {' | '.join(f'{d.mean_union_size:.1f}' for d in report.datasets)} |",
-    ]
-    for system in report.datasets[0].systems:
-        # An asterisk marks a Holm-adjusted p-value below 0.05.
-        cells = [
-            f"{d.systems[system].ndcg_at_10:.4f}{'*' if d.p_holm.get(system, 1.0) < 0.05 else ''}"
-            for d in report.datasets
-        ]
-        lines.append(f"| {system} | {' | '.join(cells)} |")
-    lines += [
-        "",
-        "`*`: differs from BM25, Holm-adjusted p < 0.05 over all dataset-system pairs.",
-        "",
+        *group_tables(report.groups),
+        *dataset_table(report.datasets),
         "## Latency",
         "",
         "Mean wall-clock milliseconds per query of this Python implementation. Feature rows "

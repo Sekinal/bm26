@@ -3,6 +3,9 @@
 Each search operator is defined once, as Julia source for PySR and as an exactly
 equivalent SymPy function. The definitions agree on the whole real line, not only on
 the positive inputs that ranking features take.
+
+`OPERATORS` is the grammar of v1 and v2. `MONOTONE_V2_OPERATORS` is that of v2.1, whose
+equations must also pass `certify_monotone`: no evidence may lower a score.
 """
 
 from __future__ import annotations
@@ -57,6 +60,69 @@ OPERATORS: dict[str, Operator] = {
     "lnorm": Operator("lnorm(x) = log1p(1 / abs(x))", lambda x: sp.log(1 + 1 / sp.Abs(x)), 1, 3),
 }
 
+
+# The v2.1 primitives stay opaque to SymPy, so that no simplification can rewrite them into
+# a form that is no longer recognizably monotone.
+class pos_sqrt(sp.Function):  # type: ignore[misc]
+    """sqrt(max(0, x))."""
+
+    nargs = 1
+
+
+class pos_log1p(sp.Function):  # type: ignore[misc]
+    """log(1 + max(0, x))."""
+
+    nargs = 1
+
+
+class sigmoid(sp.Function):  # type: ignore[misc]
+    """1 / (1 + exp(-x))."""
+
+    nargs = 1
+
+
+class softplus(sp.Function):  # type: ignore[misc]
+    """log(1 + exp(x))."""
+
+    nargs = 1
+
+
+MONOTONE_V2_OPERATORS: dict[str, Operator] = {
+    "pos_sqrt": Operator("pos_sqrt(x) = sqrt(max(zero(x), x))", pos_sqrt, 1, 2),
+    "pos_log1p": Operator("pos_log1p(x) = log1p(max(zero(x), x))", pos_log1p, 1, 2),
+    "sigmoid": Operator(
+        "sigmoid(x) = x >= zero(x) ? inv(one(x) + exp(-x)) : exp(x) / (one(x) + exp(x))",
+        sigmoid,
+        1,
+        4,
+    ),
+    "softplus": Operator(
+        "softplus(x) = x > zero(x) ? x + log1p(exp(-x)) : log1p(exp(x))", softplus, 1, 4
+    ),
+}
+# NumPy definitions of the opaque functions; none overflows on a finite input.
+MONOTONE_NUMPY: dict[str, Callable[[Any], Any]] = {
+    "pos_sqrt": lambda x: np.sqrt(np.maximum(0.0, x)),
+    "pos_log1p": lambda x: np.log1p(np.maximum(0.0, x)),
+    "sigmoid": lambda x: np.exp(-np.logaddexp(0.0, -x)),
+    "softplus": lambda x: np.logaddexp(0.0, x),
+}
+# Document-level v2 features that are never negative.
+NONNEGATIVE_V2 = frozenset(
+    {
+        "bm25_norm",
+        "bm25f_norm",
+        "early_ev",
+        "max_pass_bm25",
+        "pass_lift",
+        "ordered_prox",
+        "char4_residual",
+        "idf_cov",
+        "query_gate",
+        "static_res_maxsim",
+    }
+)
+
 # Plain mathematical functions, accepted so that simplified equations parse again.
 _FUNCTIONS: dict[str, tuple[int, Callable[..., sp.Expr]]] = {
     **{name: (op.arity, op.to_sympy) for name, op in OPERATORS.items()},
@@ -66,6 +132,7 @@ _FUNCTIONS: dict[str, tuple[int, Callable[..., sp.Expr]]] = {
     "exp": (1, sp.exp),
     "abs": (1, sp.Abs),
     "Abs": (1, sp.Abs),
+    **{name: (op.arity, op.to_sympy) for name, op in MONOTONE_V2_OPERATORS.items()},
 }
 _BINARY: dict[type[ast.operator], Callable[[sp.Expr, sp.Expr], sp.Expr]] = {
     ast.Add: lambda x, y: x + y,
@@ -85,12 +152,22 @@ def feature_symbol(name: str) -> sp.Symbol:
     return sp.Symbol(name, nonnegative=True)
 
 
-def parse_equation(text: str, features: Sequence[str]) -> sp.Expr:
+def parameter_symbol(name: str) -> sp.Symbol:
+    """Return the symbol of a named free parameter, about which only realness is known."""
+    return sp.Symbol(name, real=True)
+
+
+def parse_equation(text: str, features: Sequence[str], parameters: Sequence[str] = ()) -> sp.Expr:
     """Parse an equation over a whitelisted grammar; the text is never evaluated as code.
 
     Float literals become tunable constants. Integer literals stay exact, because they
-    come from operator definitions such as the 1 in x / (1 + x).
+    come from operator definitions such as the 1 in x / (1 + x). Names in `parameters`
+    become free symbols, to be passed to `compile_equation` or substituted.
     """
+    ambiguous = sorted(set(parameters) & {*features, *_FUNCTIONS})
+    if ambiguous:
+        msg = f"Parameters {ambiguous} are also features or functions."
+        raise ValueError(msg)
 
     def convert(node: ast.expr) -> sp.Expr:
         match node:
@@ -102,6 +179,8 @@ def parse_equation(text: str, features: Sequence[str]) -> sp.Expr:
                 return sp.Float(number)
             case ast.Name(id=name) if name in features:
                 return feature_symbol(name)
+            case ast.Name(id=name) if name in parameters:
+                return parameter_symbol(name)
             case ast.UnaryOp(op=ast.USub(), operand=operand):
                 return -convert(operand)
             case ast.UnaryOp(op=ast.UAdd(), operand=operand):
@@ -155,7 +234,7 @@ def compile_equation(
     if unknown:
         msg = f"Equation uses unavailable inputs: {sorted(str(s) for s in unknown)}."
         raise ValueError(msg)
-    function: Any = sp.lambdify(arguments, expr, modules="numpy", cse=True)
+    function: Any = sp.lambdify(arguments, expr, modules=[MONOTONE_NUMPY, "numpy"], cse=True)
 
     def evaluate(*columns: FloatArray | float) -> FloatArray:
         # Callers reject non-finite scores explicitly, so NumPy need not warn as well.
@@ -177,6 +256,9 @@ def expression_complexity(expr: sp.Expr) -> int:
     if expr.is_Number:
         return 2 if expr.is_Float else 1
     children = sum(expression_complexity(arg) for arg in expr.args)
+    opaque = MONOTONE_V2_OPERATORS.get(expr.func.__name__)
+    if opaque is not None:
+        return children + opaque.complexity
     if expr.is_Mul:
         # A leading -1 is a subtraction, already charged by the enclosing sum.
         return children + len(expr.args) - 1 - 2 * int(expr.args[0] == -1)
@@ -195,3 +277,64 @@ def tidy_equation(expr: sp.Expr) -> sp.Expr:
     """
     forms = [expr, sp.together(expr), sp.cancel(expr)]
     return min(forms, key=lambda form: (expression_complexity(form), str(form)))
+
+
+# ------------------------------------------------------------- monotonicity certificate
+
+
+@dataclass(frozen=True, slots=True)
+class _Shape:
+    """What the certificate has proven about a subexpression."""
+
+    # Nondecreasing in every feature.
+    monotone: bool
+    # Never negative on the feature domain.
+    nonnegative: bool
+    # Contains a symbol, rather than being a constant.
+    dependent: bool
+
+
+def _shape(node: sp.Expr, nonnegative_features: frozenset[str]) -> _Shape:
+    if node.is_Symbol:
+        return _Shape(True, node.name in nonnegative_features, True)
+    if node.is_number and not node.atoms(sp.Function):
+        return _Shape(bool(node.is_real and node.is_finite), bool(node.is_nonnegative), False)
+
+    parts = [_shape(arg, nonnegative_features) for arg in node.args]
+    dependent = any(part.dependent for part in parts)
+    unproven = _Shape(False, False, dependent)
+    if not parts or not all(part.monotone for part in parts):
+        return unproven
+    nonnegative = all(part.nonnegative for part in parts)
+
+    if node.is_Add:
+        return _Shape(True, nonnegative, dependent)
+    if node.is_Mul:
+        # A varying factor keeps its direction only if all others are nonnegative.
+        for i, part in enumerate(parts):
+            others = parts[:i] + parts[i + 1 :]
+            if part.dependent and not all(other.nonnegative for other in others):
+                return unproven
+        return _Shape(True, nonnegative, dependent)
+    if isinstance(node, (pos_sqrt, pos_log1p, sigmoid, softplus)):
+        return _Shape(True, True, dependent)
+    if isinstance(node, sp.log) and nonnegative:
+        # Such as log(1 + x), which is what log1p(x) parses to.
+        terms = sp.Add.make_args(node.args[0])
+        offset = sum(term for term in terms if term.is_Number)
+        if offset > 0:
+            return _Shape(True, bool(offset >= 1), dependent)
+        return unproven
+    if node.is_Pow and parts[0].nonnegative and node.exp.is_number and node.exp.is_positive:
+        return _Shape(True, True, dependent)
+    return unproven
+
+
+def certify_monotone(expr: sp.Expr, nonnegative_features: frozenset[str] = NONNEGATIVE_V2) -> bool:
+    """Prove that an equation is finite-valued and nondecreasing in each feature.
+
+    The certificate is structural and conservative: False means "not proven", and some
+    monotone equations are rejected. Free parameters count as signed inputs, so templates
+    must be certified after substituting their values.
+    """
+    return _shape(expr, nonnegative_features).monotone

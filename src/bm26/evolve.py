@@ -6,7 +6,7 @@ import importlib
 import logging
 import math
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -31,13 +31,16 @@ from bm26.config import (
     is_term_mode,
 )
 from bm26.grammar import (
+    MONOTONE_V2_OPERATORS,
     OPERATORS,
     SIGNED_V2_FEATURES,
     CompiledEquation,
+    certify_monotone,
     compile_equation,
     equation_string,
     expression_complexity,
     feature_symbol,
+    parameter_symbol,
     parse_equation,
     tidy_equation,
     tunable_constants,
@@ -50,8 +53,10 @@ __all__ = [
     "DistillationData",
     "EquationRecord",
     "EvolutionResult",
+    "NoValidEquationError",
     "RankingPairs",
     "RawEquation",
+    "TemplatePolishResult",
     "TrainingPool",
     "affine_ndcg_sweep",
     "behavioral_fingerprint",
@@ -59,9 +64,12 @@ __all__ = [
     "check_term_monotonicity",
     "deduplicate_equations",
     "evolve_equations",
+    "instantiate_template",
+    "is_valid_equation",
     "normalize_teacher_targets",
     "pairwise_loss",
     "polish_constants",
+    "polish_template",
     "run_bm25_rediscovery",
     "run_symbolic_search",
     "sample_ranking_pairs",
@@ -378,8 +386,7 @@ class RawEquation(BaseModel):
 SearchBackend = Callable[[DistillationData, PySRConfig, PairwiseLoss, int], list[RawEquation]]
 
 
-def pysr_options(config: PySRConfig, seed: int) -> dict[str, Any]:
-    """Return the `PySRRegressor` arguments that define the grammar and search budget."""
+def _legacy_grammar_options() -> dict[str, Any]:
     # Outer operator -> operators that may not appear anywhere inside it.
     forbidden = {
         "logp": ("logp", "root", "lnorm"),
@@ -388,11 +395,6 @@ def pysr_options(config: PySRConfig, seed: int) -> dict[str, Any]:
         "hsat": ("sat", "hsat"),
         "lnorm": ("lnorm", "logp", "root", "sat", "hsat"),
     }
-    parallelism = (
-        {"parallelism": "serial", "deterministic": True}
-        if config.deterministic
-        else {"parallelism": "multithreading"}
-    )
     return {
         "binary_operators": ["+", "-", "*", OPERATORS["pdiv"].julia],
         "unary_operators": [op.julia for op in OPERATORS.values() if op.arity == 1],
@@ -416,6 +418,41 @@ def pysr_options(config: PySRConfig, seed: int) -> dict[str, Any]:
             "*": 1,
             **{name: op.complexity for name, op in OPERATORS.items()},
         },
+    }
+
+
+def _monotone_grammar_options() -> dict[str, Any]:
+    """Every operator is nondecreasing, but products and negative constants still are not.
+
+    The search may therefore propose equations that `certify_monotone` must reject.
+    """
+    names = tuple(MONOTONE_V2_OPERATORS)
+    return {
+        "binary_operators": ["+", "*"],
+        "unary_operators": [op.julia for op in MONOTONE_V2_OPERATORS.values()],
+        "extra_sympy_mappings": {name: op.to_sympy for name, op in MONOTONE_V2_OPERATORS.items()},
+        "constraints": dict.fromkeys(names, 9),
+        "nested_constraints": {outer: dict.fromkeys(names, 0) for outer in names},
+        "complexity_of_operators": {
+            "+": 1,
+            "*": 1,
+            **{name: op.complexity for name, op in MONOTONE_V2_OPERATORS.items()},
+        },
+    }
+
+
+def pysr_options(config: PySRConfig, seed: int) -> dict[str, Any]:
+    """Return the `PySRRegressor` arguments that define the grammar and search budget."""
+    grammar = (
+        _monotone_grammar_options() if config.grammar == "monotone" else _legacy_grammar_options()
+    )
+    parallelism = (
+        {"parallelism": "serial", "deterministic": True}
+        if config.deterministic
+        else {"parallelism": "multithreading"}
+    )
+    return {
+        **grammar,
         "complexity_of_constants": 2,
         "niterations": config.niterations,
         "populations": config.populations,
@@ -552,6 +589,51 @@ def _round_constants(expr: sp.Expr, digits: int) -> sp.Expr:
     )
 
 
+def _multistart(
+    negated: Callable[[FloatArray], float],
+    points: FloatArray,
+    bounds: Sequence[tuple[float, float]],
+    config: PolishConfig,
+) -> None:
+    """Evaluate all points, then refine the best ones; `negated` records what it sees."""
+    ranked = np.argsort([negated(p) for p in points], kind="stable")
+    for i in ranked[: config.n_refine]:
+        minimize(
+            negated,
+            points[i],
+            method="Powell",
+            bounds=bounds,
+            options={"maxfev": config.powell_max_evals, "xtol": 1e-2, "ftol": 1e-5},
+        )
+
+
+def _sobol_unit(dimensions: int, config: PolishConfig) -> FloatArray:
+    sampler = qmc.Sobol(dimensions, rng=np.random.default_rng(config.seed))
+    unit: FloatArray = sampler.random_base2(math.ceil(math.log2(config.n_sobol)))
+    return unit[: config.n_sobol]
+
+
+def _choose_rounded(
+    candidates: Sequence[sp.Expr],
+    best_value: float,
+    evaluate: Callable[[sp.Expr], float],
+    is_valid: Callable[[sp.Expr], bool],
+    config: PolishConfig,
+) -> tuple[int, float] | None:
+    """Return the index and value of the first valid candidate that loses next to nothing.
+
+    If each loses more than the tolerance, the best one is returned; if none is valid, None.
+    """
+    choices: list[tuple[int, float]] = []
+    for i, candidate in enumerate(candidates):
+        if is_valid(candidate):
+            value = evaluate(candidate)
+            if value >= best_value - config.rounding_tolerance:
+                return i, value
+            choices.append((i, value))
+    return max(choices, key=lambda choice: choice[1], default=None)
+
+
 def polish_constants(
     expr: sp.Expr,
     features: Sequence[str],
@@ -607,40 +689,122 @@ def polish_constants(
                 best, best_value = candidate, value
             return -value
 
-        sampler = qmc.Sobol(len(constants), rng=np.random.default_rng(cfg.seed))
-        unit = sampler.random_base2(math.ceil(math.log2(cfg.n_sobol)))[: cfg.n_sobol]
+        unit = _sobol_unit(len(constants), cfg)
         points = np.vstack([np.zeros(len(constants)), reach * (2.0 * unit - 1.0)])
-        ranked = np.argsort([negated(p) for p in points], kind="stable")
-        for i in ranked[: cfg.n_refine]:
-            minimize(
-                negated,
-                points[i],
-                method="Powell",
-                bounds=[(-reach, reach)] * len(constants),
-                options={"maxfev": cfg.powell_max_evals, "xtol": 1e-2, "ftol": 1e-5},
-            )
+        _multistart(negated, points, [(-reach, reach)] * len(constants), cfg)
 
-    choices: list[tuple[sp.Expr, float]] = []
-    for candidate in (
-        _round_constants(best, 2),
-        _round_constants(best, 3),
-        _round_constants(expr, 3),
-    ):
-        if is_valid(candidate):
-            value = evaluate(candidate)
-            if value >= best_value - cfg.rounding_tolerance:
-                choices = [(candidate, value)]
-                break
-            choices.append((candidate, value))
-    if not choices:
-        # Rounding broke validity every time; keep full precision rather than fail.
-        choices = [(best, best_value)]
-    final, final_value = max(choices, key=lambda choice: choice[1])
+    rounded = [_round_constants(best, 2), _round_constants(best, 3), _round_constants(expr, 3)]
+    choice = _choose_rounded(rounded, best_value, evaluate, is_valid, cfg)
+    # If rounding broke validity every time, keep full precision rather than fail.
+    final, final_value = (best, best_value) if choice is None else (rounded[choice[0]], choice[1])
     return PolishResult(
         expression=equation_string(final),
         initial_ndcg=initial,
         ndcg=final_value,
         num_evaluations=evaluations,
+    )
+
+
+class TemplatePolishResult(PolishResult):
+    """A polished template with the values chosen for its named parameters."""
+
+    params: dict[str, float]
+
+
+def instantiate_template(expr: sp.Expr, values: Mapping[str, float]) -> sp.Expr:
+    """Substitute named parameters; 0 and 1 become exact, so neutral terms disappear."""
+    return expr.xreplace(
+        {
+            parameter_symbol(name): sp.Integer(int(v)) if v in (0.0, 1.0) else sp.Float(float(v))
+            for name, v in values.items()
+        }
+    )
+
+
+def polish_template(
+    expr: sp.Expr,
+    features: Sequence[str],
+    params: Mapping[str, float],
+    bounds: Mapping[str, tuple[float, float]],
+    objective: Objective,
+    config: PolishConfig | None = None,
+    is_valid: Callable[[sp.Expr], bool] = lambda _: True,
+) -> TemplatePolishResult:
+    """Maximize macro NDCG@10 over named parameters within inclusive bounds, then round.
+
+    `expr` comes from `parse_equation(..., parameters=...)` and `params` holds initial
+    values. Unlike in `polish_constants`, each parameter is searched on a linear scale over
+    its own range, and equal values are never tied. The configuration's `max_ratio` and
+    `max_constants` do not apply. Invalid equations are never returned.
+    """
+    cfg = config or PolishConfig()
+    names = tuple(params)
+    symbols = [parameter_symbol(name) for name in names]
+    free = {str(s) for s in expr.free_symbols - {feature_symbol(f) for f in features}}
+    if not names or set(names) != free or set(names) != set(bounds):
+        msg = f"Need values and bounds of exactly {sorted(free)}; got {names} and {list(bounds)}."
+        raise ValueError(msg)
+    for name, value in params.items():
+        low, high = bounds[name]
+        if not (math.isfinite(low) and math.isfinite(high) and low <= value <= high):
+            msg = f"Parameter {name}={value} is outside its bounds [{low}, {high}]."
+            raise ValueError(msg)
+    lows = np.array([bounds[name][0] for name in names], dtype=np.float64)
+    highs = np.array([bounds[name][1] for name in names], dtype=np.float64)
+    spans = highs - lows
+    evaluations = 0
+
+    def evaluate(candidate: sp.Expr) -> float:
+        nonlocal evaluations
+        evaluations += 1
+        return macro_average(objective(compile_equation(candidate, features), features))
+
+    best = {name: float(value) for name, value in params.items()}
+    start = instantiate_template(expr, best)
+    if not is_valid(start):
+        msg = f"Refusing to polish an invalid equation: {equation_string(start)}"
+        raise ValueError(msg)
+    initial = best_value = evaluate(start)
+    compiled = compile_equation(expr, features, symbols)
+
+    def negated(unit: FloatArray) -> float:
+        nonlocal evaluations, best, best_value
+        theta = np.clip(lows + spans * unit, lows, highs)
+        evaluations += 1
+        value = macro_average(objective(lambda *columns: compiled(*columns, *theta), features))
+        if value > best_value:
+            values = dict(zip(names, theta.tolist(), strict=True))
+            if not is_valid(instantiate_template(expr, values)):
+                return 0.0
+            best, best_value = values, value
+        return -value
+
+    origin = (np.array(list(params.values())) - lows) / np.where(spans > 0.0, spans, 1.0)
+    points = np.vstack([origin, _sobol_unit(len(names), cfg)])
+    _multistart(negated, points, [(0.0, 1.0)] * len(names), cfg)
+
+    def rounded(values: Mapping[str, float], digits: int) -> dict[str, float]:
+        return {
+            # Rounding may step over a bound that has more digits.
+            name: min(max(float(f"{value:.{digits}g}"), bounds[name][0]), bounds[name][1])
+            for name, value in values.items()
+        }
+
+    options = [rounded(best, 2), rounded(best, 3), rounded(params, 3)]
+    choice = _choose_rounded(
+        [instantiate_template(expr, values) for values in options],
+        best_value,
+        evaluate,
+        is_valid,
+        cfg,
+    )
+    final, final_value = (best, best_value) if choice is None else (options[choice[0]], choice[1])
+    return TemplatePolishResult(
+        expression=equation_string(instantiate_template(expr, final)),
+        initial_ndcg=initial,
+        ndcg=final_value,
+        num_evaluations=evaluations,
+        params=final,
     )
 
 
@@ -696,8 +860,18 @@ class EvolutionResult(BaseModel):
     num_valid_equations: int
 
 
-def is_valid_equation(expr: sp.Expr, mode: ExperimentMode) -> bool:
-    """Whether an equation is finite, not constant, and (per term) properly monotone."""
+class NoValidEquationError(ValueError):
+    """A search found nothing that is usable as a ranker."""
+
+
+def is_valid_equation(expr: sp.Expr, mode: ExperimentMode, require_monotone: bool = False) -> bool:
+    """Whether an equation is finite, not constant, and (per term) properly monotone.
+
+    With `require_monotone`, it must also pass the structural `certify_monotone`, which is
+    meant for document-level v2 modes and proves nothing about per-term equations.
+    """
+    if require_monotone and not certify_monotone(expr):
+        return False
     features = feature_columns_for_mode(mode)
     if is_term_mode(mode):
         return check_term_monotonicity(compile_equation(expr, features), features).passed
@@ -717,11 +891,14 @@ def evolve_equations(
     max_finalists: int = 10,
     tolerance: float = 0.002,
     search: SearchBackend = run_symbolic_search,
+    require_monotone: bool = False,
 ) -> EvolutionResult:
     """Search, filter, deduplicate, polish, and select equations for one mode.
 
     Discovery uses `pools`, constants use `polish_objective`, and the final choice uses
-    `selection_objective`. The three should cover disjoint source queries.
+    `selection_objective`. The three should cover disjoint source queries. With
+    `require_monotone`, only equations certified by `certify_monotone` are admitted, and
+    polishing cannot leave that set.
     """
     cfg = pysr or PySRConfig()
     features = feature_columns_for_mode(mode)
@@ -744,12 +921,17 @@ def evolve_equations(
                     tidy_equation(data.prefactor * parse_equation(raw.equation, data.features))
                     for raw in found
                 )
-    valid = [
-        expr for expr in deduplicate_equations(equations, features) if is_valid_equation(expr, mode)
-    ]
+
+    def is_valid(expr: sp.Expr) -> bool:
+        return is_valid_equation(expr, mode, require_monotone)
+
+    # Certify before deduplicating, which could otherwise keep only the uncertified one of
+    # two equations with similar behavior.
+    admitted = [e for e in equations if certify_monotone(e)] if require_monotone else equations
+    valid = [expr for expr in deduplicate_equations(admitted, features) if is_valid(expr)]
     if not valid:
         msg = f"{mode}: none of the {len(equations)} discovered equations is a valid ranker."
-        raise ValueError(msg)
+        raise NoValidEquationError(msg)
 
     def polish_ndcg(expr: sp.Expr) -> float:
         return macro_average(polish_objective(compile_equation(expr, features), features))
@@ -758,9 +940,7 @@ def evolve_equations(
     promising = sorted(valid, key=polish_ndcg, reverse=True)[:max_finalists]
     polished = [
         parse_equation(
-            polish_constants(
-                expr, features, polish_objective, polish, lambda e: is_valid_equation(e, mode)
-            ).expression,
+            polish_constants(expr, features, polish_objective, polish, is_valid).expression,
             features,
         )
         for expr in promising

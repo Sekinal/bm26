@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Annotated, Any, cast
 
@@ -18,13 +18,20 @@ from bm26.evaluate import EvaluationReport
 from bm26.export import LANGUAGES, export_kernel
 from bm26.pipeline import ALL_MODES, Pipeline
 from bm26.teacher import SaturationAudit
+from bm26.v2_astra import (
+    AstraReport,
+    AstraSelection,
+    astra_root,
+    evaluate_astra,
+    select_astra,
+)
 from bm26.v2_pipeline import (
     V2_MODES,
     CoreReport,
     FeatureSettings,
     V2Config,
+    V2GroupResult,
     V2Pipeline,
-    V2Report,
 )
 
 app = typer.Typer(
@@ -335,8 +342,8 @@ def _print_core(report: CoreReport) -> None:
         )
 
 
-def _print_v2_report(report: V2Report) -> None:
-    for group in report.groups:
+def _print_v2_groups(groups: Sequence[V2GroupResult]) -> None:
+    for group in groups:
         table = Table(
             "System",
             "Stage",
@@ -416,7 +423,7 @@ def v2_eval(
         first_stage=first_stage,
         max_eval_queries=max_eval_queries,
     )
-    _print_v2_report(pipeline.evaluate(resamples))
+    _print_v2_groups(pipeline.evaluate(resamples).groups)
     console.print(f"Wrote {pipeline.root / 'report_v2.md'}")
 
 
@@ -443,5 +450,67 @@ def v2_run(
         niterations=niterations,
         max_eval_queries=max_eval_queries,
     )
-    _print_v2_report(pipeline.run(_parse_v2_modes(mode), resamples))
+    _print_v2_groups(pipeline.run(_parse_v2_modes(mode), resamples).groups)
     console.print(f"Wrote {pipeline.root / 'report_v2.md'}")
+
+
+def _print_astra_selection(selection: AstraSelection) -> None:
+    table = Table(
+        "Mode",
+        "Winner",
+        "Equation",
+        "Complexity",
+        "Macro NDCG@10",
+        "v2",
+        title="v2.1 on source dev",
+    )
+    for track in selection.tracks:
+        best = track.winner.record
+        table.add_row(
+            track.mode,
+            track.winner.id,
+            best.expression,
+            str(best.complexity),
+            f"{best.macro_ndcg:.4f}",
+            f"{track.incumbent.record.macro_ndcg:.4f}",
+        )
+    console.print(table)
+
+
+def _print_astra_report(report: AstraReport) -> None:
+    _print_v2_groups(report.groups)
+    table = Table("Targets", "System", "Baseline", "Delta [95% CI]", "p (Holm)", title="v2.1")
+    for test in report.group_head_to_head:
+        c = test.comparison
+        table.add_row(
+            test.scope,
+            test.system,
+            test.baseline,
+            f"{c.delta:+.4f} ({c.ci_low:+.4f}, {c.ci_high:+.4f})",
+            f"{test.p_holm:.4f}",
+        )
+    console.print(table)
+
+
+@app.command("v2-astra")
+@v2_app.command("astra")
+def v2_astra(
+    ctx: typer.Context,
+    run_pysr: Annotated[
+        bool, typer.Option("--run-pysr/--no-run-pysr", help="Also run a monotone PySR search.")
+    ] = True,
+    niterations: Annotated[
+        int, typer.Option("--niterations", min=1, help="PySR iterations per search.")
+    ] = 80,
+    evaluate_targets: Annotated[
+        bool,
+        typer.Option("--evaluate/--no-evaluate", help="Evaluate the winners on cached targets."),
+    ] = True,
+    resamples: ResamplesOption = 10_000,
+) -> None:
+    """Select monotone v2.1 equations on cached source pools, lock them, and evaluate them."""
+    pipeline = _v2_pipeline(ctx, dev_pools="union", niterations=niterations)
+    _print_astra_selection(select_astra(pipeline, run_pysr=run_pysr))
+    if evaluate_targets:
+        _print_astra_report(evaluate_astra(pipeline, resamples))
+    console.print(f"Wrote {astra_root(pipeline)}")
