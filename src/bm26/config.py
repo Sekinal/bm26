@@ -107,6 +107,35 @@ NANOHYBRID_V2_FEATURES: tuple[str, ...] = (
 # BM26-MicroCross v2: adds the per-query z-score of a 4.4M-parameter cross-encoder.
 MICROCROSS_V2_FEATURES: tuple[str, ...] = (*NANOHYBRID_V2_FEATURES, "micro_ce_z")
 
+# BM26-NanoHybrid v3: adds a second static model, residual evidence over a denominator that
+# coverage shares, and the nonnegative inputs of the N6-N10 laws.
+NANOHYBRID_V3_FEATURES: tuple[str, ...] = (
+    *NANOHYBRID_V2_FEATURES,
+    "idf_cov_all",
+    "static_mrl_cos",
+    "static_mrl_best_pass_cos",
+    "static_mrl_res_maxsim",
+    "static_res_agree",
+    "lex_v2_1",
+    "pos_potion",
+    "pos_mrl",
+    "pos_mrl_pass",
+    "static_agree",
+    "static_res_mean",
+)
+
+# BM26-MicroCross v3: a raw cross-encoder logit, its two normalizations within the scored
+# candidates, and the frozen evidence that may correct it.
+MICROCROSS_V3_FEATURES: tuple[str, ...] = (
+    "micro_ce_logit",
+    "micro_ce_z",
+    "micro_ce_margin",
+    "nano_v3",
+    "lex_v2_1",
+    "static_agree",
+    "static_res_mean",
+)
+
 ExperimentMode = Literal[
     "bm26_term",
     "bm26_core",
@@ -117,6 +146,9 @@ ExperimentMode = Literal[
     "bm26_lexical_v2",
     "bm26_nanohybrid_v2",
     "bm26_microcross_v2",
+    "bm26_nanohybrid_v3",
+    "bm26_microcross_v3_17m",
+    "bm26_microcross_v3_32m",
 ]
 
 _MODE_FEATURES: dict[ExperimentMode, tuple[str, ...]] = {
@@ -129,6 +161,9 @@ _MODE_FEATURES: dict[ExperimentMode, tuple[str, ...]] = {
     "bm26_lexical_v2": LEXICAL_V2_FEATURES,
     "bm26_nanohybrid_v2": NANOHYBRID_V2_FEATURES,
     "bm26_microcross_v2": MICROCROSS_V2_FEATURES,
+    "bm26_nanohybrid_v3": NANOHYBRID_V3_FEATURES,
+    "bm26_microcross_v3_17m": MICROCROSS_V3_FEATURES,
+    "bm26_microcross_v3_32m": MICROCROSS_V3_FEATURES,
 }
 
 

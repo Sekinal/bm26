@@ -5,7 +5,8 @@ equivalent SymPy function. The definitions agree on the whole real line, not onl
 the positive inputs that ranking features take.
 
 `OPERATORS` is the grammar of v1 and v2. `MONOTONE_V2_OPERATORS` is that of v2.1, whose
-equations must also pass `certify_monotone`: no evidence may lower a score.
+equations must also pass `certify_monotone`: no evidence may lower a score. v3 keeps that
+grammar, adds features, and lets the certificate see through `exp`.
 """
 
 from __future__ import annotations
@@ -24,7 +25,7 @@ FloatArray = NDArray[np.float64]
 CompiledEquation = Callable[..., FloatArray]
 
 _POSITIVE_FEATURES = frozenset({"tf", "idf", "dl_ratio", "tf_pos"})
-# Inputs of the v2 equations that can be negative. Unlike for static_cos, whose v1
+# Inputs of the v2 and v3 equations that can be negative. Unlike for static_cos, whose v1
 # treatment is kept, equations over them are also compared on negative values.
 SIGNED_V2_FEATURES = frozenset(
     {
@@ -34,6 +35,11 @@ SIGNED_V2_FEATURES = frozenset(
         "static_best_pass_cos",
         "static_max_win_cos",
         "micro_ce_z",
+        # v3
+        "static_mrl_cos",
+        "static_mrl_best_pass_cos",
+        "micro_ce_logit",
+        "micro_ce_margin",
     }
 )
 _SIGNED_FEATURES = SIGNED_V2_FEATURES | {"static_cos"}
@@ -107,6 +113,15 @@ MONOTONE_NUMPY: dict[str, Callable[[Any], Any]] = {
     "sigmoid": lambda x: np.exp(-np.logaddexp(0.0, -x)),
     "softplus": lambda x: np.logaddexp(0.0, x),
 }
+# Beyond this exponent `exp` is constant, so that no finite input overflows.
+MAX_EXPONENT = 80.0
+
+
+def _safe_exp(x: Any) -> Any:  # noqa: ANN401
+    """Return exp(x) with a clipped exponent; it is nondecreasing, positive, and finite."""
+    return np.exp(np.clip(x, -MAX_EXPONENT, MAX_EXPONENT))
+
+
 # Document-level v2 features that are never negative.
 NONNEGATIVE_V2 = frozenset(
     {
@@ -122,6 +137,19 @@ NONNEGATIVE_V2 = frozenset(
         "static_res_maxsim",
     }
 )
+# The same for v3, which only adds features.
+NONNEGATIVE_V3 = NONNEGATIVE_V2 | {
+    "idf_cov_all",
+    "static_mrl_res_maxsim",
+    "static_res_agree",
+    "lex_v2_1",
+    "pos_potion",
+    "pos_mrl",
+    "pos_mrl_pass",
+    "static_agree",
+    "static_res_mean",
+    "nano_v3",
+}
 
 # Plain mathematical functions, accepted so that simplified equations parse again.
 _FUNCTIONS: dict[str, tuple[int, Callable[..., sp.Expr]]] = {
@@ -234,7 +262,8 @@ def compile_equation(
     if unknown:
         msg = f"Equation uses unavailable inputs: {sorted(str(s) for s in unknown)}."
         raise ValueError(msg)
-    function: Any = sp.lambdify(arguments, expr, modules=[MONOTONE_NUMPY, "numpy"], cse=True)
+    modules = [{**MONOTONE_NUMPY, "exp": _safe_exp}, "numpy"]
+    function: Any = sp.lambdify(arguments, expr, modules=modules, cse=True)
 
     def evaluate(*columns: FloatArray | float) -> FloatArray:
         # Callers reject non-finite scores explicitly, so NumPy need not warn as well.
@@ -318,6 +347,9 @@ def _shape(node: sp.Expr, nonnegative_features: frozenset[str]) -> _Shape:
         return _Shape(True, nonnegative, dependent)
     if isinstance(node, (pos_sqrt, pos_log1p, sigmoid, softplus)):
         return _Shape(True, True, dependent)
+    if isinstance(node, sp.exp):
+        # Positive whatever the sign of its argument, which is already known to be monotone.
+        return _Shape(True, True, dependent)
     if isinstance(node, sp.log) and nonnegative:
         # Such as log(1 + x), which is what log1p(x) parses to.
         terms = sp.Add.make_args(node.args[0])
@@ -330,7 +362,7 @@ def _shape(node: sp.Expr, nonnegative_features: frozenset[str]) -> _Shape:
     return unproven
 
 
-def certify_monotone(expr: sp.Expr, nonnegative_features: frozenset[str] = NONNEGATIVE_V2) -> bool:
+def certify_monotone(expr: sp.Expr, nonnegative_features: frozenset[str] = NONNEGATIVE_V3) -> bool:
     """Prove that an equation is finite-valued and nondecreasing in each feature.
 
     The certificate is structural and conservative: False means "not proven", and some
@@ -338,3 +370,11 @@ def certify_monotone(expr: sp.Expr, nonnegative_features: frozenset[str] = NONNE
     must be certified after substituting their values.
     """
     return _shape(expr, nonnegative_features).monotone
+
+
+def certify_nonnegative(
+    expr: sp.Expr, nonnegative_features: frozenset[str] = NONNEGATIVE_V3
+) -> bool:
+    """Prove that an equation is monotone and never negative, so it may scale other evidence."""
+    shape = _shape(expr, nonnegative_features)
+    return shape.monotone and shape.nonnegative

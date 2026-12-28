@@ -16,7 +16,9 @@ from bm26.certificate import certify_term_equation
 from bm26.config import CORE_FEATURES, ExperimentMode, PipelineConfig, TeacherBackendChoice
 from bm26.evaluate import EvaluationReport
 from bm26.export import LANGUAGES, export_kernel
+from bm26.micro_v3 import MicroSize
 from bm26.pipeline import ALL_MODES, Pipeline
+from bm26.static_v3 import POOLS
 from bm26.teacher import SaturationAudit
 from bm26.v2_astra import (
     AstraReport,
@@ -32,6 +34,17 @@ from bm26.v2_pipeline import (
     V2Config,
     V2GroupResult,
     V2Pipeline,
+)
+from bm26.v3_pipeline import (
+    MICRO_MODES,
+    MICRO_SIZES,
+    MicroSelection,
+    NanoSelection,
+    PoolComparison,
+    TargetGroup,
+    V3Config,
+    V3Pipeline,
+    V3Report,
 )
 
 app = typer.Typer(
@@ -514,3 +527,207 @@ def v2_astra(
     if evaluate_targets:
         _print_astra_report(evaluate_astra(pipeline, resamples))
     console.print(f"Wrote {astra_root(pipeline)}")
+
+
+# ---------------------------------------------------------------------------------- v3
+
+v3_app = typer.Typer(help="BM26 v3 phases; the same commands as v3-pools, v3-nano, ...")
+app.add_typer(v3_app, name="v3", no_args_is_help=True)
+
+PoolOption = Annotated[
+    str | None,
+    typer.Option(help=f"Candidate pool, one of {list(POOLS)}; U3, or the locked one."),
+]
+ModelsOption = Annotated[
+    str | None, typer.Option(help=f"Cross-encoders, comma-separated: {','.join(MICRO_SIZES)}.")
+]
+RunPySROption = Annotated[
+    bool, typer.Option("--run-pysr/--no-run-pysr", help="Also run a monotone PySR search.")
+]
+V3IterationsOption = Annotated[
+    int | None, typer.Option("--niterations", min=1, help="PySR iterations per v3 search (120).")
+]
+
+
+def _v3_pipeline(
+    ctx: typer.Context,
+    *,
+    pool: str | None = None,
+    niterations: int | None = None,
+    max_length: int | None = None,
+    max_eval_queries: int | None = None,
+) -> V3Pipeline:
+    if pool is not None and pool not in POOLS:
+        msg = f"Unknown pool {pool!r}; choose from {list(POOLS)}."
+        raise typer.BadParameter(msg)
+    overrides = {
+        "pool": pool,
+        "pysr": {"niterations": niterations},
+        "max_length": max_length,
+        "max_eval_queries": max_eval_queries,
+    }
+    try:
+        v3 = V3Config.model_validate(_merge(V3Config().model_dump(), overrides))
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    return V3Pipeline(cast(PipelineConfig, ctx.obj), v3)
+
+
+def _parse_sizes(value: str | None) -> tuple[MicroSize, ...] | None:
+    if value is None:
+        return None
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    unknown = sorted(set(names) - set(MICRO_SIZES))
+    if unknown or not names:
+        msg = f"Unknown models {unknown}; choose from {list(MICRO_SIZES)}."
+        raise typer.BadParameter(msg)
+    return tuple(cast(MicroSize, name) for name in dict.fromkeys(names))
+
+
+def _parse_group(value: str) -> TargetGroup:
+    if value not in ("legacy", "fresh", "all"):
+        msg = f"Unknown group {value!r}; choose from ['legacy', 'fresh', 'all']."
+        raise typer.BadParameter(msg)
+    return cast(TargetGroup, value)
+
+
+def _print_v3_pools(comparison: PoolComparison) -> None:
+    table = Table(
+        "Pool",
+        "Candidates",
+        "NDCG@10",
+        "Union recall",
+        "Oracle NDCG@10",
+        "Mean size",
+        title="v3 pools on source dev",
+    )
+    for p in comparison.pools:
+        table.add_row(
+            p.pool,
+            p.description,
+            f"{p.macro('ndcg_at_10'):.4f}",
+            f"{p.macro('union_recall'):.4f}",
+            f"{p.macro('oracle_ndcg_at_10'):.4f}",
+            f"{p.macro('mean_candidates'):.1f}",
+        )
+    console.print(table)
+
+
+def _print_v3_nano(selection: NanoSelection) -> None:
+    table = Table("System", "Macro NDCG@10", "Equation", title="NanoHybrid v3 on source dev")
+    for b in selection.baselines:
+        table.add_row(b.name, f"{b.macro_ndcg:.4f}", "-")
+    best = selection.winner.record
+    table.add_row(
+        f"bm26_nanohybrid_v3 ({selection.winner_id})",
+        f"{best.macro_ndcg:.4f}",
+        best.expression,
+        style="bold",
+    )
+    console.print(table)
+
+
+def _print_v3_micro(selection: MicroSelection) -> None:
+    table = Table("System", "Macro NDCG@10", "Equation", title="MicroCross v3 on source dev")
+    for track in selection.tracks:
+        for b in track.baselines:
+            table.add_row(b.name, f"{b.macro_ndcg:.4f}", "-")
+        best = track.winner.record
+        table.add_row(
+            f"{MICRO_MODES[track.size]} ({track.winner_id})",
+            f"{best.macro_ndcg:.4f}",
+            best.expression,
+            style="bold",
+        )
+    console.print(table)
+    for track in selection.tracks:
+        depth = "full pool" if track.suggested_k is None else f"K={track.suggested_k}"
+        console.print(f"Suggested cascade depth of {track.size}: {depth}")
+
+
+def _print_v3_report(report: V3Report) -> None:
+    _print_v2_groups(report.groups)
+    table = Table(
+        "Targets",
+        "System",
+        "Baseline",
+        "Delta [95% CI]",
+        "p (Holm)",
+        "Win/tie/loss",
+        title="Fusion against the standalone cross-encoder",
+    )
+    for t in report.head_to_head:
+        c = t.comparison
+        table.add_row(
+            t.scope,
+            t.system,
+            t.baseline,
+            f"{c.delta:+.4f} ({c.ci_low:+.4f}, {c.ci_high:+.4f})",
+            f"{t.p_holm:.4f}",
+            f"{t.wins}/{t.ties}/{t.losses}",
+            style="bold" if t.family == "primary" else None,
+        )
+    console.print(table)
+
+
+@app.command("v3-pools")
+@v3_app.command("pools")
+def v3_pools(ctx: typer.Context) -> None:
+    """Build the dual-static source pools, and compare U1-U5 on source dev."""
+    pipeline = _v3_pipeline(ctx)
+    _print_v3_pools(pipeline.pools())
+    console.print(f"Wrote {pipeline.root / 'pool_comparison.md'}")
+
+
+@app.command("v3-nano")
+@v3_app.command("nano")
+def v3_nano(
+    ctx: typer.Context,
+    pool: PoolOption = None,
+    run_pysr: RunPySROption = True,
+    niterations: V3IterationsOption = None,
+) -> None:
+    """Select a monotone NanoHybrid v3 equation on source dev, and lock it."""
+    pipeline = _v3_pipeline(ctx, pool=pool, niterations=niterations)
+    _print_v3_nano(pipeline.nano(run_pysr=run_pysr))
+    console.print(f"Wrote {pipeline.nano_path}")
+
+
+@app.command("v3-micro")
+@v3_app.command("micro")
+def v3_micro(
+    ctx: typer.Context,
+    models: ModelsOption = None,
+    pool: PoolOption = None,
+    run_pysr: RunPySROption = True,
+    niterations: V3IterationsOption = None,
+    max_length: Annotated[
+        int | None, typer.Option(min=16, help="Token limit of a (query, document) pair (2048).")
+    ] = None,
+) -> None:
+    """Select one monotone MicroCross v3 equation per cross-encoder, and lock all systems."""
+    pipeline = _v3_pipeline(ctx, pool=pool, niterations=niterations, max_length=max_length)
+    _print_v3_micro(pipeline.micro(_parse_sizes(models) or MICRO_SIZES, run_pysr=run_pysr))
+    console.print(f"Wrote {pipeline.frozen_path}")
+
+
+@app.command("v3-eval")
+@v3_app.command("eval")
+def v3_eval(
+    ctx: typer.Context,
+    group: Annotated[str, typer.Option(help="Targets to read: legacy, fresh, or all.")] = "legacy",
+    models: ModelsOption = None,
+    pool: PoolOption = None,
+    cascade_k: Annotated[
+        int | None,
+        typer.Option(min=1, help="Score only NanoHybrid's top K; default: every candidate."),
+    ] = None,
+    max_eval_queries: EvalQueriesOption = None,
+    resamples: ResamplesOption = 10_000,
+) -> None:
+    """Evaluate the locked v3 systems on one group of targets."""
+    targets, sizes = _parse_group(group), _parse_sizes(models)
+    pipeline = _v3_pipeline(ctx, pool=pool, max_eval_queries=max_eval_queries)
+    report = pipeline.evaluate(targets, sizes=sizes, cascade_k=cascade_k, n_resamples=resamples)
+    _print_v3_report(report)
+    console.print(f"Wrote {pipeline.root / f'report_v3_{targets}.md'}")
