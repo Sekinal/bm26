@@ -21,7 +21,19 @@ FloatArray = NDArray[np.float64]
 CompiledEquation = Callable[..., FloatArray]
 
 _POSITIVE_FEATURES = frozenset({"tf", "idf", "dl_ratio", "tf_pos"})
-_SIGNED_FEATURES = frozenset({"static_cos"})
+# Inputs of the v2 equations that can be negative. Unlike for static_cos, whose v1
+# treatment is kept, equations over them are also compared on negative values.
+SIGNED_V2_FEATURES = frozenset(
+    {
+        "ql_norm",
+        "ql_contrast",
+        "static_lead_cos",
+        "static_best_pass_cos",
+        "static_max_win_cos",
+        "micro_ce_z",
+    }
+)
+_SIGNED_FEATURES = SIGNED_V2_FEATURES | {"static_cos"}
 
 
 @dataclass(frozen=True, slots=True)

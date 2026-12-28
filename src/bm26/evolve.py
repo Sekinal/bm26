@@ -32,6 +32,7 @@ from bm26.config import (
 )
 from bm26.grammar import (
     OPERATORS,
+    SIGNED_V2_FEATURES,
     CompiledEquation,
     compile_equation,
     equation_string,
@@ -490,7 +491,10 @@ def behavioral_fingerprint(expr: sp.Expr, features: Sequence[str]) -> FloatArray
         }
     else:
         points = qmc.Sobol(len(features), scramble=False).random_base2(8)
-        columns = {name: points[:, i] for i, name in enumerate(features)}
+        columns = {
+            name: 2.0 * points[:, i] - 1.0 if name in SIGNED_V2_FEATURES else points[:, i]
+            for i, name in enumerate(features)
+        }
     size = next(iter(columns.values())).size
     values = np.broadcast_to(
         compile_equation(expr, features)(*(columns[name] for name in features)), (size,)

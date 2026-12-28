@@ -16,10 +16,17 @@ DatasetName = Literal[
     "trec-covid",
     "scidocs",
     "cqadupstack-android",
+    "cqadupstack-english",
+    "cqadupstack-gaming",
+    "cqadupstack-gis",
+    "cqadupstack-mathematica",
     "cqadupstack-physics",
     "cqadupstack-programmers",
     "cqadupstack-stats",
+    "cqadupstack-tex",
     "cqadupstack-unix",
+    "cqadupstack-webmasters",
+    "cqadupstack-wordpress",
 ]
 
 # How repeated query terms are weighted: 1, 1 + ln(qtf), or qtf.
@@ -71,8 +78,44 @@ HYBRID_FEATURES: tuple[str, ...] = (
     "static_cos",
 )
 
+# BM26-Lexical v2: localized, ordered, and query-adaptive evidence without a neural model.
+LEXICAL_V2_FEATURES: tuple[str, ...] = (
+    "bm25_norm",
+    "bm25f_norm",
+    "early_ev",
+    "max_pass_bm25",
+    "pass_lift",
+    "ql_norm",
+    "ql_contrast",
+    "ordered_prox",
+    "char4_residual",
+    "idf_cov",
+    "query_gate",
+)
+
+# BM26-NanoHybrid v2: adds static-embedding evidence; no transformer runs at query time.
+NANOHYBRID_V2_FEATURES: tuple[str, ...] = (
+    *LEXICAL_V2_FEATURES,
+    "static_cos",
+    "static_lead_cos",
+    "static_res_maxsim",
+    "static_best_pass_cos",
+    "static_max_win_cos",
+)
+
+# BM26-MicroCross v2: adds the per-query z-score of a 4.4M-parameter cross-encoder.
+MICROCROSS_V2_FEATURES: tuple[str, ...] = (*NANOHYBRID_V2_FEATURES, "micro_ce_z")
+
 ExperimentMode = Literal[
-    "bm26_term", "bm26_core", "bm26_pos", "bm26_pure", "bm26_plus", "bm26_hybrid"
+    "bm26_term",
+    "bm26_core",
+    "bm26_pos",
+    "bm26_pure",
+    "bm26_plus",
+    "bm26_hybrid",
+    "bm26_lexical_v2",
+    "bm26_nanohybrid_v2",
+    "bm26_microcross_v2",
 ]
 
 _MODE_FEATURES: dict[ExperimentMode, tuple[str, ...]] = {
@@ -82,6 +125,9 @@ _MODE_FEATURES: dict[ExperimentMode, tuple[str, ...]] = {
     "bm26_pure": PURE_LEXICAL_FEATURES,
     "bm26_plus": BM25_PLUS_FEATURES,
     "bm26_hybrid": HYBRID_FEATURES,
+    "bm26_lexical_v2": LEXICAL_V2_FEATURES,
+    "bm26_nanohybrid_v2": NANOHYBRID_V2_FEATURES,
+    "bm26_microcross_v2": MICROCROSS_V2_FEATURES,
 }
 
 
@@ -250,6 +296,16 @@ class PySRConfig(BaseModel):
 
 def _specs(split: str, *names: DatasetName) -> tuple[DatasetSplitSpec, ...]:
     return tuple(DatasetSplitSpec(name=name, split=split) for name in names)
+
+
+# Collections that no v1 experiment has read; they confirm v2 after everything is locked.
+FRESH_EVAL_DATASETS: tuple[DatasetSplitSpec, ...] = _specs(
+    "test",
+    "cqadupstack-physics",
+    "cqadupstack-stats",
+    "cqadupstack-english",
+    "cqadupstack-gaming",
+)
 
 
 class PipelineConfig(BaseModel):

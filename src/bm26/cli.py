@@ -18,6 +18,14 @@ from bm26.evaluate import EvaluationReport
 from bm26.export import LANGUAGES, export_kernel
 from bm26.pipeline import ALL_MODES, Pipeline
 from bm26.teacher import SaturationAudit
+from bm26.v2_pipeline import (
+    V2_MODES,
+    CoreReport,
+    FeatureSettings,
+    V2Config,
+    V2Pipeline,
+    V2Report,
+)
 
 app = typer.Typer(
     name="bm26",
@@ -235,3 +243,205 @@ def export(
 def run_all(ctx: typer.Context, mode: ModeOption = None) -> None:
     """Run every phase: prepare, baselines, evolve, evaluate, export."""
     _print_report(_pipeline(ctx).run_all(_parse_modes(mode)))
+
+
+# ---------------------------------------------------------------------------------- v2
+
+v2_app = typer.Typer(help="BM26 v2 phases; the same commands as v2-core, v2-evolve, ...")
+app.add_typer(v2_app, name="v2", no_args_is_help=True)
+
+V2ModeOption = Annotated[
+    list[str] | None,
+    typer.Option("--mode", "-m", help=f"Mode to evolve; repeatable. One of {list(V2_MODES)}."),
+]
+StaticModelOption = Annotated[
+    str | None, typer.Option(help="Model2Vec checkpoint, e.g. minishlab/potion-base-8M.")
+]
+MicroOption = Annotated[bool, typer.Option(help="Use the 4.4M-parameter cross-encoder.")]
+FirstStageOption = Annotated[
+    str | None, typer.Option(help="First stage of the candidate union: bm25 or core_b.")
+]
+DevPoolsOption = Annotated[
+    str | None,
+    typer.Option(help="cached: teacher-scored dev pools; union: all dev queries."),
+]
+IterationsOption = Annotated[
+    int | None, typer.Option("--niterations", help="PySR iterations per v2 search (80).")
+]
+EvalQueriesOption = Annotated[
+    int | None, typer.Option(help="Query cap per target, for smoke runs only.")
+]
+ResamplesOption = Annotated[int, typer.Option(min=1, help="Permutation/bootstrap draws.")]
+
+
+def _v2_pipeline(
+    ctx: typer.Context,
+    *,
+    static_model: str | None = None,
+    micro: bool = True,
+    first_stage: str | None = None,
+    dev_pools: str | None = None,
+    niterations: int | None = None,
+    max_eval_queries: int | None = None,
+) -> V2Pipeline:
+    overrides = {
+        "features": {"static_model": static_model},
+        "first_stage": first_stage,
+        "dev_pools": dev_pools,
+        "pysr": {"niterations": niterations},
+        "max_eval_queries": max_eval_queries,
+    }
+    base = V2Config() if micro else V2Config(features=FeatureSettings(micro_model=None))
+    try:
+        v2 = V2Config.model_validate(_merge(base.model_dump(), overrides))
+    except ValueError as error:
+        raise typer.BadParameter(str(error)) from error
+    return V2Pipeline(cast(PipelineConfig, ctx.obj), v2)
+
+
+def _parse_v2_modes(values: list[str] | None) -> tuple[ExperimentMode, ...] | None:
+    if not values:
+        return None
+    unknown = sorted(set(values) - set(V2_MODES))
+    if unknown:
+        msg = f"Unknown mode {unknown}; choose from {list(V2_MODES)}."
+        raise typer.BadParameter(msg)
+    return tuple(cast(ExperimentMode, value) for value in dict.fromkeys(values))
+
+
+def _print_core(report: CoreReport) -> None:
+    tuning = report.tuning
+    table = Table(
+        "System", "Parameters", "Macro NDCG@10", "Robust gain", "Worst gain", title="Core v2 on dev"
+    )
+    bm25 = sum(tuning.bm25_ndcg.values()) / len(tuning.bm25_ndcg)
+    table.add_row("bm25", "k=1.2, b=0.75", f"{bm25:.4f}", "-", "-")
+    for tuned in (*tuning.ladder, *tuning.systems.values()):
+        parameters = tuned.params.model_dump(exclude={"family", "core_a"}, exclude_defaults=False)
+        table.add_row(
+            # Brackets in ladder names are not markup.
+            tuned.name.replace("[", "\\["),
+            ", ".join(f"{name}={value:g}" for name, value in parameters.items()),
+            f"{tuned.macro_ndcg:.4f}",
+            f"{tuned.robust_gain:+.4f}",
+            f"{tuned.worst_gain:+.4f}",
+        )
+    console.print(table)
+    for name, bound in report.bounds.items():
+        console.print(
+            f"{name}: Core-B bounds verified on {bound.num_scores} scores; pruning evaluates "
+            f"{bound.evaluated_fraction:.1%} of matches; {tuning.verbose_query_share[name]:.1%} "
+            "of dev queries have 16+ terms"
+        )
+
+
+def _print_v2_report(report: V2Report) -> None:
+    for group in report.groups:
+        table = Table(
+            "System",
+            "Stage",
+            "NDCG@10",
+            "Recall@100",
+            "Delta [95% CI]",
+            "p (Holm)",
+            title=f"{group.group.capitalize()}-{len(group.datasets)} macro average",
+        )
+        for s in sorted(group.systems, key=lambda s: -s.ndcg_at_10):
+            c = s.comparison
+            table.add_row(
+                s.system,
+                s.stage,
+                f"{s.ndcg_at_10:.4f}",
+                f"{s.recall_at_100:.4f}",
+                "reference" if c is None else f"{c.delta:+.4f} ({c.ci_low:+.4f}, {c.ci_high:+.4f})",
+                "-" if s.p_holm is None else f"{s.p_holm:.4f}",
+                style="bold" if s.system.startswith("bm26") else None,
+            )
+        console.print(table)
+        console.print(
+            f"Candidate oracle NDCG@10: BM25@50 {group.oracle_bm25_50:.4f}, "
+            f"union {group.oracle_union:.4f}"
+        )
+
+
+@app.command("v2-core")
+@v2_app.command("core")
+def v2_core(ctx: typer.Context) -> None:
+    """Tune the v2 first-stage scorers on source dev, and verify their WAND bounds."""
+    _print_core(_v2_pipeline(ctx).core())
+
+
+@app.command("v2-evolve")
+@v2_app.command("evolve")
+def v2_evolve(
+    ctx: typer.Context,
+    mode: V2ModeOption = None,
+    static_model: StaticModelOption = None,
+    micro: MicroOption = True,
+    first_stage: FirstStageOption = None,
+    dev_pools: DevPoolsOption = None,
+    niterations: IterationsOption = None,
+) -> None:
+    """Enrich the cached teacher pools, evolve the v2 equations, and lock all systems."""
+    pipeline = _v2_pipeline(
+        ctx,
+        static_model=static_model,
+        micro=micro,
+        first_stage=first_stage,
+        dev_pools=dev_pools,
+        niterations=niterations,
+    )
+    table = Table("Mode", "Equation", "Complexity", "Macro NDCG@10", title="Selected equations")
+    for result in pipeline.evolve(_parse_v2_modes(mode)):
+        best = result.selected
+        table.add_row(best.mode, best.expression, str(best.complexity), f"{best.macro_ndcg:.4f}")
+    console.print(table)
+
+
+@app.command("v2-eval")
+@v2_app.command("eval")
+def v2_eval(
+    ctx: typer.Context,
+    static_model: StaticModelOption = None,
+    micro: MicroOption = True,
+    first_stage: FirstStageOption = None,
+    max_eval_queries: EvalQueriesOption = None,
+    resamples: ResamplesOption = 10_000,
+) -> None:
+    """Evaluate the locked v2 systems and learned controls on Legacy-5 and Fresh-4."""
+    pipeline = _v2_pipeline(
+        ctx,
+        static_model=static_model,
+        micro=micro,
+        first_stage=first_stage,
+        max_eval_queries=max_eval_queries,
+    )
+    _print_v2_report(pipeline.evaluate(resamples))
+    console.print(f"Wrote {pipeline.root / 'report_v2.md'}")
+
+
+@app.command("v2-run")
+@v2_app.command("run")
+def v2_run(
+    ctx: typer.Context,
+    mode: V2ModeOption = None,
+    static_model: StaticModelOption = None,
+    micro: MicroOption = True,
+    first_stage: FirstStageOption = None,
+    dev_pools: DevPoolsOption = None,
+    niterations: IterationsOption = None,
+    max_eval_queries: EvalQueriesOption = None,
+    resamples: ResamplesOption = 10_000,
+) -> None:
+    """Run every v2 phase: core, evolve, eval."""
+    pipeline = _v2_pipeline(
+        ctx,
+        static_model=static_model,
+        micro=micro,
+        first_stage=first_stage,
+        dev_pools=dev_pools,
+        niterations=niterations,
+        max_eval_queries=max_eval_queries,
+    )
+    _print_v2_report(pipeline.run(_parse_v2_modes(mode), resamples))
+    console.print(f"Wrote {pipeline.root / 'report_v2.md'}")
